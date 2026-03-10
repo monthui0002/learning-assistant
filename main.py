@@ -1,4 +1,4 @@
-"""Main entrypoint for the arXiv Telegram bot."""
+"""Main entrypoint for the Daily Knowledge Telegram bot."""
 
 from __future__ import annotations
 
@@ -6,10 +6,13 @@ import logging
 
 from bot.commands import BotCommands
 from bot.telegram_bot import build_application
-from config.settings import Settings
+from config.settings import Settings, normalize_language
 from scheduler.scheduler import DailyReportScheduler
-from services.arxiv_service import ArxivService
+from services.aggregator_service import AggregatorService
+from services.blog_service import BlogService
 from services.cache_service import make_cache
+from services.github_service import GitHubService
+from services.hn_service import HNService
 from services.ranking_service import RankingService
 from services.summarizer_service import SummarizerService
 
@@ -31,16 +34,28 @@ def main() -> None:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable")
 
     cache = make_cache(settings.redis_url)
-    arxiv_service = ArxivService(cache=cache, cache_ttl_seconds=settings.cache_ttl_seconds)
+    blog_service = BlogService(cache=cache, cache_ttl_seconds=settings.cache_ttl_seconds)
+    hn_service = HNService(cache=cache, cache_ttl_seconds=settings.cache_ttl_seconds)
+    github_service = GitHubService(cache=cache, cache_ttl_seconds=settings.cache_ttl_seconds)
+    aggregator_service = AggregatorService(
+        blog_service=blog_service,
+        hn_service=hn_service,
+        github_service=github_service,
+    )
     ranking_service = RankingService()
     summarizer_service = SummarizerService(api_key=settings.openai_api_key, model=settings.openai_model)
 
     commands = BotCommands(
-        arxiv_service=arxiv_service,
+        aggregator_service=aggregator_service,
         ranking_service=ranking_service,
         summarizer_service=summarizer_service,
+        feeds=settings.engineering_feeds,
         default_top_n=settings.default_top_n,
-        arxiv_max_results=settings.arxiv_max_results,
+        default_language=normalize_language(settings.default_language) or "en",
+        blog_max_items=settings.blog_max_items,
+        hn_max_items=settings.hn_max_items,
+        github_max_items=settings.github_max_items,
+        github_language=settings.github_trending_language,
     )
     application = build_application(settings.telegram_bot_token, commands)
 
@@ -52,14 +67,18 @@ def main() -> None:
         else:
             scheduler = DailyReportScheduler(
                 application=application,
-                arxiv_service=arxiv_service,
+                aggregator_service=aggregator_service,
                 ranking_service=ranking_service,
                 summarizer_service=summarizer_service,
                 chat_id=settings.telegram_daily_chat_id,
-                category=settings.schedule_category,
-                ranking=settings.schedule_ranking,
+                feeds=settings.engineering_feeds,
+                schedule_command=settings.schedule_command,
+                language=settings.schedule_language,
                 top_n=settings.default_top_n,
-                max_results=settings.arxiv_max_results,
+                blog_max_items=settings.blog_max_items,
+                hn_max_items=settings.hn_max_items,
+                github_max_items=settings.github_max_items,
+                github_language=settings.github_trending_language,
                 schedule_time_utc=settings.schedule_time_utc,
             )
             scheduler.start()

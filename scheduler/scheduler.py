@@ -1,13 +1,15 @@
-"""Daily scheduler for automatic paper reports."""
+"""Daily scheduler for Software Engineering Radar digests."""
 
 from __future__ import annotations
 
 import logging
-from datetime import time
+from datetime import time, timezone
 
 from telegram.ext import Application, ContextTypes
 
-from services.arxiv_service import ArxivService
+from config.settings import normalize_language
+from models.dev_content import DevContent
+from services.aggregator_service import AggregatorService
 from services.ranking_service import RankingService
 from services.summarizer_service import SummarizerService
 
@@ -15,43 +17,49 @@ logger = logging.getLogger(__name__)
 
 
 class DailyReportScheduler:
-    """Scheduler that posts daily top-paper reports using Telegram JobQueue."""
+    """Scheduler that posts daily top developer content reports."""
 
     def __init__(
         self,
         application: Application,
-        arxiv_service: ArxivService,
+        aggregator_service: AggregatorService,
         ranking_service: RankingService,
         summarizer_service: SummarizerService,
         chat_id: str,
-        category: str,
-        ranking: str,
+        feeds: list[str],
+        schedule_command: str,
+        language: str,
         top_n: int,
-        max_results: int,
+        blog_max_items: int,
+        hn_max_items: int,
+        github_max_items: int,
+        github_language: str,
         schedule_time_utc: str,
     ) -> None:
         self.application = application
-        self.arxiv_service = arxiv_service
+        self.aggregator_service = aggregator_service
         self.ranking_service = ranking_service
         self.summarizer_service = summarizer_service
         self.chat_id = chat_id
-        self.category = category
-        self.ranking = ranking
+        self.feeds = feeds
+        self.schedule_command = schedule_command
+        self.language = normalize_language(language) or "en"
         self.top_n = top_n
-        self.max_results = max_results
+        self.blog_max_items = blog_max_items
+        self.hn_max_items = hn_max_items
+        self.github_max_items = github_max_items
+        self.github_language = github_language
         self.schedule_time_utc = schedule_time_utc
 
     def start(self) -> None:
-        """Register daily job in the Telegram job queue."""
         if self.application.job_queue is None:
             logger.warning("JobQueue is unavailable; scheduler disabled")
             return
-
         hour, minute = self._parse_time(self.schedule_time_utc)
         self.application.job_queue.run_daily(
             callback=self._send_daily_report,
             time=time(hour=hour, minute=minute),
-            name="daily_arxiv_report",
+            name="daily_software_radar",
         )
         logger.info("Daily scheduler registered for %02d:%02d UTC", hour, minute)
 
@@ -69,28 +77,54 @@ class DailyReportScheduler:
 
     async def _send_daily_report(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
-            papers = self.arxiv_service.fetch_papers(self.category, max_results=self.max_results)
-            top_papers = self.ranking_service.rank(papers, strategy=self.ranking, top_n=self.top_n)
-            if not top_papers:
-                await context.bot.send_message(
-                    chat_id=self.chat_id,
-                    text=f"No papers found today for {self.category}.",
-                )
+            items = await self._fetch_by_mode(self.schedule_command)
+            strategy = "popularity" if self.schedule_command == "repos" else "hybrid"
+            top_items = await self.ranking_service.rank(items, strategy=strategy, top_n=self.top_n)
+            if not top_items:
+                await context.bot.send_message(chat_id=self.chat_id, text="No content found for daily digest.")
                 return
 
-            await context.bot.send_message(
-                chat_id=self.chat_id,
-                text=f"Daily arXiv report ({self.category}, {self.ranking})",
-            )
-            for paper in top_papers:
-                summary = self.summarizer_service.summarize(paper)
-                text = (
-                    f"📄 {paper.title}\n"
-                    f"🧠 {summary}\n"
-                    f"👨 {paper.authors_text}\n"
-                    f"📅 {paper.published.date().isoformat()}\n"
-                    f"🔗 {paper.link}"
+            await context.bot.send_message(chat_id=self.chat_id, text="🔥 Software Engineering Radar")
+            for idx, item in enumerate(top_items, start=1):
+                await context.bot.send_message(
+                    chat_id=self.chat_id,
+                    text=await self._render_item(idx, item),
                 )
-                await context.bot.send_message(chat_id=self.chat_id, text=text)
         except Exception:
             logger.exception("Daily report failed")
+
+    async def _fetch_by_mode(self, mode: str) -> list[DevContent]:
+        if mode == "devnews":
+            return await self.aggregator_service.fetch_devnews(self.feeds, max_items=self.blog_max_items)
+        if mode == "repos":
+            return await self.aggregator_service.fetch_repos(
+                max_items=self.github_max_items,
+                language=self.github_language,
+            )
+        return await self.aggregator_service.fetch_trending(
+            feeds=self.feeds,
+            blog_max_items=self.blog_max_items,
+            hn_max_items=self.hn_max_items,
+            github_max_items=self.github_max_items,
+            github_language=self.github_language,
+        )
+
+    async def _render_item(self, idx: int, item: DevContent) -> str:
+        summary = await self.summarizer_service.summarize(item, language=self.language)
+        published = item.published_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        section = self._section_title(item)
+        return (
+            f"{idx}. {section}\n"
+            f"Title: {item.title}\n"
+            f"{summary}\n"
+            f"Published: {published}\n"
+            f"URL: {item.url}"
+        )
+
+    @staticmethod
+    def _section_title(item: DevContent) -> str:
+        if item.source == "github":
+            return "GitHub Trending Repo"
+        if item.source == "hackernews":
+            return "Hacker News Discussion"
+        return "Architecture Article"

@@ -1,4 +1,4 @@
-"""Cache backends for arXiv query results."""
+"""Cache backends for external content query results."""
 
 from __future__ import annotations
 
